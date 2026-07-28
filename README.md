@@ -45,41 +45,175 @@ Pour l'initialisation du système, vous devez générer des identifiants uniques
 ---
 
 ## Explication du Code (Lignes Essentielles)
+Voici l'explication détaillée, bloc par bloc et ligne par ligne, de votre code.
 
-### 1. Le Filtre de Sécurité
+### Bloc 1 : Configuration du réseau et du Bot
+
 ```cpp
-if (chat_id != CHAT_ID_AUTORISE) {
-  bot.sendMessage(chat_id, "⛔ Accès refusé...", "");
-  Serial.println("ALERTE : Tentative d'accès non autorisée bloquée !");
-  continue;
-}
+const char* ssid = "";
+const char* password = "";
+
+const String BOT_TOKEN = "";
+const String CHAT_ID_AUTORISE = "";
 
 ```
 
-> **Pourquoi c'est essentiel :** Telegram est un réseau public. Sans ces lignes, n'importe qui trouvant le nom de votre bot pourrait inonder votre maison. Ce filtre compare instantanément l'expéditeur à votre identifiant enregistré et rejette immédiatement l'intrus.
+**Explication :**
 
-### 2. L'allumage en "Active Low"
-
-```cpp
-digitalWrite(brocheRelais, LOW); // Allume l'arrosage
-
-```
-
-> **Pourquoi c'est essentiel :** La majorité des modules relais pour Arduino/ESP32 fonctionnent en logique inversée. Envoyer un signal `LOW` (0V) ferme le circuit mécanique pour alimenter la pompe, tandis que `HIGH` (3.3V) ouvre le circuit pour couper le courant.
-
-### 3. L'Arrosage Asynchrone (Non Bloquant)
-
-```cpp
-if (arrosageEnCours && (millis() - tempsDebutArrosage >= dureeArrosage)) {
-  digitalWrite(brocheRelais, HIGH); // Coupe l'eau
-  arrosageEnCours = false;
-}
-
-```
-
-> **Pourquoi c'est essentiel :** Utiliser un traditionnel `delay(5000)` bloquerait l'ESP32 pendant 5 secondes complètes, rendant le bot incapable de lire les nouveaux messages ou de traiter des urgences. Ici, le code enregistre l'heure de départ avec `millis()` et passe son chemin. La boucle `loop()` tourne des milliers de fois par seconde, et dès que l'écart temporel atteint `dureeArrosage` (5000ms), le relais s'éteint automatiquement.
+* Ce bloc sert à stocker vos "clés d'accès". On utilise le mot-clé `const` (constante) car ces informations ne changeront jamais pendant l'exécution du programme.
+* `ssid` et `password` : Ce sont le nom et le mot de passe de votre box Wi-Fi. Le format `const char*` est très utilisé en C++ pour stocker du texte léger.
+* `BOT_TOKEN` : C'est le mot de passe de votre bot Telegram (obtenu via BotFather).
+* `CHAT_ID_AUTORISE` : C'est votre "identifiant" sur Telegram. Il empêche n'importe qui de contrôler votre système d'arrosage.
 
 ---
+
+### Bloc 2 : Configuration du matériel (Broches / GPIO)
+
+```cpp
+const int brocheRelais = 26;
+
+```
+
+**Explication :**
+
+* Cette ligne indique au microcontrôleur (l'ESP32) sur quelle broche (pin) physique le relais est branché. Ici, c'est la broche **GPIO 26**.
+* Si vous changez le fil de place physiquement, c'est le seul numéro que vous aurez à modifier dans tout le code.
+
+---
+
+### Bloc 3 : Objets de communication et Variables globales
+
+```cpp
+WiFiClientSecure clientSecurise;
+UniversalTelegramBot bot(BOT_TOKEN, clientSecurise);
+
+unsigned long derniereVerification = 0;
+const int delaiVerification = 1000;
+
+bool arrosageEnCours = false;
+unsigned long tempsDebutArrosage = 0;
+const unsigned long dureeArrosage = 5000; 
+
+```
+
+**Explication :**
+
+* **Les objets de communication :** `clientSecurise` prépare une connexion internet cryptée (HTTPS), ce qui est obligatoire pour parler aux serveurs de Telegram. `bot` est l'outil qui va utiliser cette connexion sécurisée avec votre `BOT_TOKEN`.
+* **Le chronomètre des messages :** `delaiVerification` (1000 ms) et `derniereVerification` vont servir à demander à Telegram "As-tu des nouveaux messages ?" toutes les secondes, sans bloquer la carte. (On utilise `unsigned long` car la fonction `millis()` retourne un très grand nombre).
+* **Le gestionnaire d'arrosage :**
+* `arrosageEnCours` : Une variable booléenne (Vrai ou Faux) qui sert de "mémoire". Elle dit au programme si l'eau coule en ce moment ou non.
+* `tempsDebutArrosage` : Gardera en mémoire le moment exact (en millisecondes) où le relais a été allumé.
+* `dureeArrosage` : Le temps que doit durer l'arrosage (5000 ms = 5 secondes).
+
+
+
+---
+
+### Bloc 4 : Fonction pour traiter les messages reçus
+
+```cpp
+void traiterNouveauxMessages(int nombreDeMessages) {
+  for (int i = 0; i < nombreDeMessages; i++) {
+    // ... (Extraction des données du message : ID, Texte, Nom) ...
+
+```
+
+**Explication :**
+
+* Dès qu'un ou plusieurs messages arrivent, on fait une boucle `for` pour les lire un par un. On extrait l'ID de la personne (`chat_id`) et ce qu'elle a écrit (`texteRecu`).
+
+```cpp
+    // --- LE FILTRE DE SÉCURITÉ ---
+    if (chat_id != CHAT_ID_AUTORISE) {
+      bot.sendMessage(chat_id, "⛔ Accès refusé...", "");
+      continue;
+    }
+
+```
+
+* **La sécurité :** C'est l'étape la plus importante. Si l'ID de la personne qui parle au bot est différent (`!=`) de votre ID autorisé, le bot envoie "Accès refusé" et utilise `continue` pour ignorer le reste du code et passer au message suivant.
+
+```cpp
+    // --- GESTION DES COMMANDES ---
+    if (texteRecu == "Lance l'arrosage") {
+      if (!arrosageEnCours) {
+        bot.sendMessage(chat_id, "Arrosage lancé 💧...", "");
+        digitalWrite(brocheRelais, LOW);
+        arrosageEnCours = true;
+        tempsDebutArrosage = millis();
+      } else {
+        bot.sendMessage(chat_id, "L'arrosage est déjà en cours ! ⏳", "");
+      }
+    }
+
+```
+
+* **L'action :** Si on reçoit "Lance l'arrosage", le code vérifie d'abord que `!arrosageEnCours` (le `!` veut dire "NON", donc "Si l'arrosage n'est PAS en cours").
+* Si c'est bon, on confirme sur Telegram, on allume le relais avec `LOW` (sur beaucoup de modules relais, `LOW` = Allumé et `HIGH` = Éteint), on passe la mémoire d'arrosage sur `true` (Vrai) et on déclenche le chronomètre interne (`millis()`).
+
+---
+
+### Bloc 5 : Initialisation (`setup()`)
+
+```cpp
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(brocheRelais, OUTPUT);
+  digitalWrite(brocheRelais, HIGH);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+  }
+  
+  clientSecurise.setInsecure();
+}
+
+```
+
+**Explication :**
+Cette partie s'exécute **une seule fois** quand l'ESP32 s'allume.
+
+* `Serial.begin(115200);` : Ouvre le canal de discussion avec l'ordinateur pour voir les bugs (Moniteur Série).
+* `pinMode` / `digitalWrite` : On configure la broche 26 comme une sortie de courant (`OUTPUT`) et on force son état à `HIGH` (Éteint) pour éviter que l'arrosage ne s'allume tout seul au démarrage.
+* `WiFi.begin` / `while` : Le programme tente de se connecter au Wi-Fi. Tant qu'il n'y arrive pas, il attend (`delay(500)`) en boucle.
+* `clientSecurise.setInsecure();` : C'est une astuce technique. Elle dit à la carte de ne pas vérifier la date d'expiration des certificats de sécurité de Telegram, ce qui allège le travail du petit processeur de l'ESP32.
+
+---
+
+### Bloc 6 : Boucle principale (`loop()`)
+
+La fonction `loop()` tourne à l'infini, des milliers de fois par seconde. Elle fait deux choses en parallèle.
+
+**Tâche 1 : Vérifier Telegram (sans bloquer)**
+
+```cpp
+  if (millis() - derniereVerification > delaiVerification) {
+    int nombreDeMessages = bot.getUpdates(bot.last_message_received + 1);
+    // ... traitement s'il y a un message ...
+    derniereVerification = millis();
+  }
+
+```
+
+* On soustrait le temps actuel (`millis()`) au moment de la dernière vérification. Si le résultat est supérieur à 1000 millisecondes, alors on interroge Telegram. Ensuite, on remet le chronomètre à zéro. C'est infiniment mieux qu'un `delay(1000)` qui paralyserait la carte.
+
+**Tâche 2 : Arrêter l'arrosage automatiquement**
+
+```cpp
+  if (arrosageEnCours && (millis() - tempsDebutArrosage >= dureeArrosage)) {
+    digitalWrite(brocheRelais, HIGH);  // On coupe l'eau
+    bot.sendMessage(CHAT_ID_AUTORISE, "Arrosage terminé ✅!", "");
+    arrosageEnCours = false;
+  }
+
+```
+
+* Le système vérifie deux conditions en même temps (le `&&` veut dire "ET") : "Est-ce qu'on est en train d'arroser ?" ET "Est-ce que le temps actuel moins le temps de départ est supérieur ou égal à 5 secondes ?".
+* Si oui : Il coupe le relais (`HIGH`), prévient le patron sur Telegram, et remet la variable `arrosageEnCours` à `false` pour que vous puissiez relancer un arrosage plus tard.
+
+
 
 ## Commandes Utilisateur
 
