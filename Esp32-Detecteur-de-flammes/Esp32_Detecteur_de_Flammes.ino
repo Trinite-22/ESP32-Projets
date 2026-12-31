@@ -26,6 +26,7 @@ const int brocheBuzzer = 26;
 // =========================================================================
 volatile bool systemeArme      = true;
 volatile bool alarmeActive     = false;
+volatile bool alerteAEnvoyer   = false; // Levé par la détection, baissé par Telegram une fois le message parti
 volatile bool armementEnAttente = false;
 volatile unsigned long heureArmementPrevue = 0;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED; // Verrou pour l'accès simultané (concurrence)
@@ -58,8 +59,10 @@ void gererNouveauxMessages(int nbNouveauxMessages) {
 
     else if (texte == "Désactiver l'alarme") {
       portENTER_CRITICAL(&mux);
-        alarmeActive = false;
-        systemeArme  = false;
+        alarmeActive      = false;
+        systemeArme       = false;
+        alerteAEnvoyer    = false;
+        armementEnAttente = false; // Annule aussi un armement en cours (délai de 15s)
       portEXIT_CRITICAL(&mux);
       digitalWrite(brocheBuzzer, LOW);
       bot.sendMessage(chat_id, "🔥 Alarme désactivée. Système en mode veille.", "");
@@ -71,8 +74,10 @@ void gererNouveauxMessages(int nbNouveauxMessages) {
       
       // Minuterie non bloquante : enregistre l'heure d'armement future
       // Le cœur de détection vérifiera cette valeur
-      heureArmementPrevue = millis() + 15000;
-      armementEnAttente = true;
+      portENTER_CRITICAL(&mux);
+        heureArmementPrevue = millis() + 15000;
+        armementEnAttente   = true;
+      portEXIT_CRITICAL(&mux);
     }
   }
 }
@@ -98,32 +103,32 @@ void tacheDetection(void* param) {
     if ((maintenant - tempsAntiRebond) > DELAI_ANTI_REBOND_MS) {
       // Signal stable pendant DELAI_ANTI_REBOND_MS -> on le traite
       if (lectureIR == LOW) {  // Obstacle / Flamme détecté(e)
+        bool nouvelleAlerte = false;
         portENTER_CRITICAL(&mux);
-        bool estArme = systemeArme;
-        bool alarmeDejaActive = alarmeActive;
+          if (systemeArme && !alarmeActive) {
+            alarmeActive   = true;
+            alerteAEnvoyer = true; // On lève juste le drapeau (flag), la tâche Telegram enverra le message
+            nouvelleAlerte = true;
+          }
         portEXIT_CRITICAL(&mux);
 
-        if (estArme && !alarmeDejaActive) {
-          portENTER_CRITICAL(&mux);
-            alarmeActive = true;
-          portEXIT_CRITICAL(&mux);
-          Serial.println(">>> FLAMME DÉTECTÉE <<<");
-          // Note : appeler sendMessage ici serait dangereux (le Wi-Fi tourne sur le Cœur 1)
-          // On lève juste le drapeau (flag), Telegram le détectera sur le Cœur 1
-        }
+        // Note : pas de sendMessage ici, l'envoi peut durer plusieurs secondes et bloquerait la détection
+        if (nouvelleAlerte) Serial.println(">>> FLAMME DÉTECTÉE <<<");
       }
     }
     dernierEtatIR = lectureIR;
 
     // --- Armement Différé (Remplace delay(15000)) ---
-    if (armementEnAttente && maintenant >= heureArmementPrevue) {
-      portENTER_CRITICAL(&mux);
+    bool vientDeSArmer = false;
+    portENTER_CRITICAL(&mux);
+      if (armementEnAttente && maintenant >= heureArmementPrevue) {
         systemeArme        = true;
         alarmeActive       = false;
         armementEnAttente  = false;
-      portEXIT_CRITICAL(&mux);
-      Serial.println("Système ARMÉ.");
-    }
+        vientDeSArmer      = true;
+      }
+    portEXIT_CRITICAL(&mux);
+    if (vientDeSArmer) Serial.println("Système ARMÉ.");
 
     // --- Buzzer Non-bloquant ---
     portENTER_CRITICAL(&mux);
@@ -149,22 +154,53 @@ void tacheDetection(void* param) {
 }
 
 // =========================================================================
-// 7. TÂCHE DU CŒUR 1 — Telegram + Notification d'Alarme
+// 7. TÂCHE DU CŒUR 1 — Wi-Fi + Telegram + Notification d'Alarme
 // =========================================================================
 void tacheTelegram(void* param) {
+  const unsigned long DELAI_RECONNEXION_MS  = 15000; // Attente entre deux essais de connexion Wi-Fi
+  const unsigned long DELAI_NOUVEL_ENVOI_MS = 5000;  // Attente après un envoi raté
+
   unsigned long derniereVerification = 0;
-  bool          alerteEnvoyee        = false; // Empêche le spam de messages
+  unsigned long dernierEssaiWifi     = millis();
+  unsigned long dernierEchecEnvoi    = millis() - DELAI_NOUVEL_ENVOI_MS; // Le premier envoi est immédiat
+  bool          wifiConnecte         = false; // Pour afficher l'état une seule fois
+  bool          demarrageAnnonce     = false;
   bool          confirmArmementEnvoyee = false;
 
   while (true) {
-    unsigned long maintenant = millis();
-
-    // --- Notification d'Alarme (Envoi unique) ---
-    if (alarmeActive && !alerteEnvoyee) {
-      bot.sendMessage(ID_CHAT_AUTORISE, "🚨 Alerte : Flamme détectée par le capteur ! 🚨", "");
-      alerteEnvoyee = true;
+    // --- Connexion Wi-Fi (la détection continue sur le Cœur 0 pendant ce temps) ---
+    if (WiFi.status() != WL_CONNECTED) {
+      wifiConnecte = false;
+      if (millis() - dernierEssaiWifi >= DELAI_RECONNEXION_MS) {
+        Serial.println("Wi-Fi absent, nouvel essai de connexion...");
+        WiFi.reconnect();
+        dernierEssaiWifi = millis();
+      }
+      vTaskDelay(100);
+      continue; // Sans Wi-Fi, inutile d'essayer Telegram
     }
-    if (!alarmeActive) alerteEnvoyee = false; // Réinitialise si l'alarme est arrêtée
+    if (!wifiConnecte) {
+      wifiConnecte = true;
+      Serial.println("Wi-Fi connecté !");
+    }
+
+    unsigned long maintenant = millis();
+    bool envoiPossible = (maintenant - dernierEchecEnvoi >= DELAI_NOUVEL_ENVOI_MS);
+
+    // --- Notification d'Alarme (un seul message par alerte, renvoyé s'il échoue) ---
+    if (alerteAEnvoyer && envoiPossible) {
+      alerteAEnvoyer = false; // Baissé avant l'envoi, pour ne pas effacer une nouvelle alerte
+      if (!bot.sendMessage(ID_CHAT_AUTORISE, "🚨 Alerte : Flamme détectée par le capteur ! 🚨", "")) {
+        alerteAEnvoyer    = true; // L'envoi a échoué : on réessaiera
+        dernierEchecEnvoi = millis();
+      }
+    }
+
+    // --- Message de démarrage (envoyé dès que Telegram répond) ---
+    else if (!demarrageAnnonce && envoiPossible) {
+      demarrageAnnonce = bot.sendMessage(ID_CHAT_AUTORISE, "🔌 Système en ligne et Armé.", "");
+      if (!demarrageAnnonce) dernierEchecEnvoi = millis();
+    }
 
     // --- Notification de Confirmation d'Armement ---
     if (!armementEnAttente && confirmArmementEnvoyee == false && systemeArme) {
@@ -194,16 +230,13 @@ void setup() {
   pinMode(brocheBuzzer, OUTPUT);
   digitalWrite(brocheBuzzer, LOW);
 
-  WiFi.begin(ssid, mot_de_passe);
-  Serial.print("Connexion au Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
-  Serial.println("\nConnecté !");
-
-  clientSecurise.setInsecure();
-  bot.sendMessage(ID_CHAT_AUTORISE, "🔌 Système en ligne et Armé.", "");
-
-  // Lancement des deux tâches sur leurs cœurs respectifs
+  // La détection démarre en premier : elle protège même sans Wi-Fi
   xTaskCreatePinnedToCore(tacheDetection, "Detection", 4096, NULL, 2, NULL, 0); // Cœur 0, Priorité 2
+
+  // Lance la connexion Wi-Fi sans l'attendre : la tâche Telegram s'en occupe
+  Serial.println("Connexion au Wi-Fi...");
+  WiFi.begin(ssid, mot_de_passe);
+  clientSecurise.setInsecure();
   xTaskCreatePinnedToCore(tacheTelegram,  "Telegram",  8192, NULL, 1, NULL, 1); // Cœur 1, Priorité 1
 }
 
