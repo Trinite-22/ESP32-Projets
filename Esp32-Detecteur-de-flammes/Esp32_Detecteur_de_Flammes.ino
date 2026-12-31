@@ -36,6 +36,7 @@ portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED; // Verrou pour l'accès simulta
 // =========================================================================
 WiFiClientSecure clientSecurise;
 UniversalTelegramBot bot(TOKEN_BOT, clientSecurise);
+int idMessageDemarrage = 0; // Numéro du message de démarrage : les messages plus anciens sont ignorés
 
 // =========================================================================
 // 5. GESTIONNAIRE DE MESSAGES TELEGRAM
@@ -47,6 +48,12 @@ void gererNouveauxMessages(int nbNouveauxMessages) {
 
     if (chat_id != ID_CHAT_AUTORISE) {
       bot.sendMessage(chat_id, "⛔ Accès refusé.", "");
+      continue;
+    }
+
+    // Ignore les commandes envoyées avant le démarrage (ex : pendant une coupure de courant)
+    if (bot.messages[i].message_id < idMessageDemarrage) {
+      Serial.println("Ancienne commande ignorée.");
       continue;
     }
 
@@ -199,7 +206,8 @@ void tacheTelegram(void* param) {
     // --- Message de démarrage (envoyé dès que Telegram répond) ---
     else if (!demarrageAnnonce && envoiPossible) {
       demarrageAnnonce = bot.sendMessage(ID_CHAT_AUTORISE, "🔌 Système en ligne et Armé.", "");
-      if (!demarrageAnnonce) dernierEchecEnvoi = millis();
+      if (demarrageAnnonce) idMessageDemarrage = bot.last_sent_message_id;
+      else dernierEchecEnvoi = millis();
     }
 
     // --- Notification de Confirmation d'Armement ---
@@ -208,7 +216,7 @@ void tacheTelegram(void* param) {
     }
 
     // --- Interrogation de Telegram (Toutes les 2s, moins agressif) ---
-    if (maintenant - derniereVerification > 2000) {
+    if (demarrageAnnonce && maintenant - derniereVerification > 2000) {
       int nbNouveauxMessages = bot.getUpdates(bot.last_message_received + 1);
       while (nbNouveauxMessages) {
         gererNouveauxMessages(nbNouveauxMessages);

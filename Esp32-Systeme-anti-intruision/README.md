@@ -124,6 +124,7 @@ Votre bot vous envoie aussi « 🔌 Système en ligne. ».
 Bon à savoir :
 - **La sirène ne s'arrête pas toute seule**, même si l'intrus est parti. Envoyez `Désactiver l'alarme`, puis `Activer l'alarme` pour surveiller à nouveau.
 - **Le système s'arme tout seul au démarrage**, y compris après une coupure de courant.
+- **Attendez le message « 🔌 Système en ligne. »** après un démarrage : les commandes envoyées avant sont ignorées.
 - **Tapez les commandes exactement comme ici**, avec les majuscules et l'apostrophe droite `'`. Certains téléphones la remplacent par `’`, et le bot ne répond pas : copiez alors la commande depuis ce tableau.
 
 ---
@@ -275,7 +276,7 @@ if (alerteAEnvoyer && envoiPossible) {
 **La lecture de vos messages**
 
 ```cpp
-if (maintenant - derniereVerification > 2000) {
+if (demarrageAnnonce && maintenant - derniereVerification > 2000) {
   int nbNouveauxMessages = bot.getUpdates(bot.last_message_received + 1);
 ```
 
@@ -295,6 +296,19 @@ if (chat_id != ID_CHAT_AUTORISE) {
 ```
 
 Si le message ne vient pas de vous, le bot répond « Accès refusé » et `continue` passe directement au message suivant. Un inconnu ne peut donc pas désactiver votre alarme.
+
+**Le filtre des anciennes commandes**
+
+```cpp
+if (bot.messages[i].message_id < idMessageDemarrage) {
+  Serial.println("Ancienne commande ignorée.");
+  continue;
+}
+```
+
+Telegram garde les messages envoyés pendant que l'ESP32 était éteint, puis les lui donne tous au démarrage. Sans ce filtre, un vieux `Désactiver l'alarme` mettrait le système en veille à son retour, sans que vous le sachiez.
+
+Telegram numérote les messages dans l'ordre. On retient donc le numéro du message « Système en ligne », et on ignore tous ceux qui ont un numéro plus petit.
 
 **Un exemple de commande**
 
