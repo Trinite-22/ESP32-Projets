@@ -1,4 +1,4 @@
-# Le Gateau 🎂 electronique
+# Le Gateau electronique
 ![Arduino Compatible](https://img.shields.io/badge/Arduino-Compatible-00979D?style=for-the-badge&logo=arduino&logoColor=white)
 ![Status](https://img.shields.io/badge/Statut-100%25%20Fonctionnel-success?style=for-the-badge)
 ![License](https://img.shields.io/badge/Licence-MIT-blue?style=for-the-badge)
