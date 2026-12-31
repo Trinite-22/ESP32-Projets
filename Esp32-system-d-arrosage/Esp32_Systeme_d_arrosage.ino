@@ -13,9 +13,10 @@ const String BOT_TOKEN = "";
 const String CHAT_ID_AUTORISE = "";
 
 // =========================================================================
-// 2. CONFIGURATION DU MATÉRIEL (Broches / GPIO)
+// 2. CONFIGURATION DU MATÉRIEL ET DE L'ARROSAGE
 // =========================================================================
 const int brocheRelais = 26;
+const unsigned long dureeArrosage = 5000;  // Durée en millisecondes (5 secondes)
 
 // =========================================================================
 // 3. OBJETS DE COMMUNICATION ET VARIABLES GLOBALES
@@ -23,16 +24,53 @@ const int brocheRelais = 26;
 WiFiClientSecure clientSecurise;
 UniversalTelegramBot bot(BOT_TOKEN, clientSecurise);
 
-unsigned long derniereVerification = 0;
-const int delaiVerification = 1000;
+// --- Variables partagées entre les deux cœurs ---
+volatile bool arrosageEnCours = false;            // L'eau doit-elle couler ?
+volatile unsigned long tempsDebutArrosage = 0;    // Moment où l'arrosage a commencé
+volatile bool finAAnnoncer = false;               // Reste-t-il un message "Arrosage terminé" à envoyer ?
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;  // Verrou pour l'accès simultané
 
-// --- NOUVELLES VARIABLES POUR L'ARROSAGE NON BLOQUANT ---
-bool arrosageEnCours = false;
-unsigned long tempsDebutArrosage = 0;
-const unsigned long dureeArrosage = 5000;  // Durée en millisecondes (5 secondes)
+// --- Variables de la boucle principale (Wi-Fi et Telegram) ---
+const unsigned long delaiVerification = 1000;   // Attente entre deux lectures des messages
+const unsigned long delaiReconnexion = 15000;   // Attente entre deux essais de connexion Wi-Fi
+const unsigned long delaiNouvelEnvoi = 5000;    // Attente après un envoi raté
+unsigned long derniereVerification = 0;
+unsigned long dernierEssaiWifi = 0;
+unsigned long dernierEchecEnvoi = 0;
+bool envoiRate = false;
+bool wifiConnecte = false;
+bool demarrageAnnonce = false;
+int idMessageDemarrage = 0;  // Numéro du message de démarrage : les messages plus anciens sont ignorés
 
 // =========================================================================
-// 4. FONCTION POUR TRAITER LES MESSAGES REÇUS
+// 4. TÂCHE DU CŒUR 0 — La pompe
+// =========================================================================
+// Cette tâche est la seule à toucher au relais. Elle ne dépend pas d'Internet :
+// elle coupe donc l'eau à l'heure, même si Telegram ne répond plus.
+void tachePompe(void* param) {
+  bool pompeAllumee = false;
+
+  while (true) {
+    portENTER_CRITICAL(&mux);
+    if (arrosageEnCours && (millis() - tempsDebutArrosage >= dureeArrosage)) {
+      arrosageEnCours = false;  // Le temps est écoulé
+      finAAnnoncer = true;      // La boucle principale enverra le message
+    }
+    bool doitCouler = arrosageEnCours;
+    portEXIT_CRITICAL(&mux);
+
+    if (doitCouler != pompeAllumee) {
+      pompeAllumee = doitCouler;
+      digitalWrite(brocheRelais, pompeAllumee ? LOW : HIGH);  // LOW = relais allumé
+      Serial.println(pompeAllumee ? "Relais ALLUMÉ" : "Relais ÉTEINT");
+    }
+
+    vTaskDelay(10);
+  }
+}
+
+// =========================================================================
+// 5. FONCTION POUR TRAITER LES MESSAGES REÇUS
 // =========================================================================
 void traiterNouveauxMessages(int nombreDeMessages) {
 
@@ -55,8 +93,15 @@ void traiterNouveauxMessages(int nombreDeMessages) {
       Serial.println("ALERTE : Tentative d'accès non autorisée bloquée !");
       continue;
     }
-    // ------------------------------
 
+    // --- LE FILTRE DES ANCIENNES COMMANDES ---
+    // Sans lui, une commande envoyée pendant que l'ESP32 était éteint lancerait la pompe au démarrage
+    if (bot.messages[i].message_id < idMessageDemarrage) {
+      Serial.println("Ancienne commande ignorée.");
+      continue;
+    }
+
+    // --- LES COMMANDES ---
     if (texteRecu == "Jarvis") {
       String messageBienvenue = "Salut patron ! Le système est sécurisé.\n";
       messageBienvenue += "Que voulez-vous que je fasse?";
@@ -64,19 +109,29 @@ void traiterNouveauxMessages(int nombreDeMessages) {
     }
 
     else if (texteRecu == "Lance l'arrosage") {
+      bool peutDemarrer = false;
+      portENTER_CRITICAL(&mux);
       // On vérifie qu'un arrosage n'est pas DÉJÀ en cours
       if (!arrosageEnCours) {
-        bot.sendMessage(chat_id, "Arrosage lancé 💧...", "");
-
-        digitalWrite(brocheRelais, LOW);
-        Serial.println("Relais ALLUMÉ");
-
-        // On enregistre le moment exact où on a allumé l'eau et on change l'état
         arrosageEnCours = true;
         tempsDebutArrosage = millis();
-      } else {
-        bot.sendMessage(chat_id, "L'arrosage est déjà en cours ! ⏳", "");
+        finAAnnoncer = false;
+        peutDemarrer = true;
       }
+      portEXIT_CRITICAL(&mux);
+
+      if (peutDemarrer) bot.sendMessage(chat_id, "Arrosage lancé 💧...", "");
+      else bot.sendMessage(chat_id, "L'arrosage est déjà en cours ! ⏳", "");
+    }
+
+    else if (texteRecu == "Arrête l'arrosage") {
+      portENTER_CRITICAL(&mux);
+      bool etaitEnCours = arrosageEnCours;
+      arrosageEnCours = false;
+      portEXIT_CRITICAL(&mux);
+
+      if (etaitEnCours) bot.sendMessage(chat_id, "Arrosage arrêté 🛑.", "");
+      else bot.sendMessage(chat_id, "Aucun arrosage en cours.", "");
     }
 
     else {
@@ -86,34 +141,66 @@ void traiterNouveauxMessages(int nombreDeMessages) {
 }
 
 // =========================================================================
-// 5. INITIALISATION
+// 6. INITIALISATION
 // =========================================================================
 void setup() {
   Serial.begin(115200);
 
   pinMode(brocheRelais, OUTPUT);
-  digitalWrite(brocheRelais, HIGH);
+  digitalWrite(brocheRelais, HIGH);  // Pompe éteinte au démarrage
 
-  Serial.print("Connexion au Wi-Fi ");
-  Serial.println(ssid);
+  // La pompe a sa propre tâche, sur le Cœur 0. La boucle loop() tourne sur le Cœur 1.
+  xTaskCreatePinnedToCore(tachePompe, "Pompe", 4096, NULL, 2, NULL, 0);
+
+  Serial.println("Connexion au Wi-Fi...");
   WiFi.begin(ssid, password);
-
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println("\nWi-Fi connecté !");
-
   clientSecurise.setInsecure();
 }
 
 // =========================================================================
-// 6. BOUCLE PRINCIPALE
+// 7. BOUCLE PRINCIPALE (CŒUR 1) — Wi-Fi et Telegram
 // =========================================================================
 void loop() {
 
-  // 1. GESTION DE LA RÉCEPTION DES MESSAGES TELEGRAM
-  if (millis() - derniereVerification > delaiVerification) {
+  // 1. CONNEXION WI-FI
+  if (WiFi.status() != WL_CONNECTED) {
+    wifiConnecte = false;
+    if (millis() - dernierEssaiWifi >= delaiReconnexion) {
+      Serial.println("Wi-Fi absent, nouvel essai de connexion...");
+      WiFi.reconnect();
+      dernierEssaiWifi = millis();
+    }
+    delay(100);
+    return;  // Sans Wi-Fi, inutile d'essayer Telegram
+  }
+  if (!wifiConnecte) {
+    wifiConnecte = true;
+    Serial.println("Wi-Fi connecté !");
+  }
+
+  // 2. MESSAGES À ENVOYER (renvoyés 5 secondes plus tard en cas d'échec)
+  if (envoiRate && millis() - dernierEchecEnvoi >= delaiNouvelEnvoi) envoiRate = false;
+
+  if (!demarrageAnnonce && !envoiRate) {
+    demarrageAnnonce = bot.sendMessage(CHAT_ID_AUTORISE, "🌱 Jarvis est en ligne.", "");
+    if (demarrageAnnonce) idMessageDemarrage = bot.last_sent_message_id;
+    else {
+      Serial.println("Telegram ne répond pas : vérifiez Internet, le token et l'identifiant.");
+      envoiRate = true;
+      dernierEchecEnvoi = millis();
+    }
+  }
+  else if (finAAnnoncer && !envoiRate) {
+    finAAnnoncer = false;
+    if (!bot.sendMessage(CHAT_ID_AUTORISE, "Arrosage terminé ✅!", "")) {
+      finAAnnoncer = true;
+      envoiRate = true;
+      dernierEchecEnvoi = millis();
+    }
+  }
+
+  // 3. MESSAGES REÇUS
+  if (demarrageAnnonce && millis() - derniereVerification > delaiVerification) {
     int nombreDeMessages = bot.getUpdates(bot.last_message_received + 1);
 
     while (nombreDeMessages) {
@@ -124,17 +211,5 @@ void loop() {
     derniereVerification = millis();
   }
 
-  // 2. GESTION DE L'ARROSAGE EN TÂCHE DE FOND
-  // Si l'arrosage est en cours ET que le temps écoulé dépasse la durée prévue
-  if (arrosageEnCours && (millis() - tempsDebutArrosage >= dureeArrosage)) {
-
-    digitalWrite(brocheRelais, HIGH);  // On coupe l'eau
-    Serial.println("Relais ÉTEINT");
-
-    // On prévient le patron que c'est fini
-    bot.sendMessage(CHAT_ID_AUTORISE, "Arrosage terminé ✅!", "");
-
-    // On réinitialise la variable pour autoriser un prochain arrosage
-    arrosageEnCours = false;
-  }
+  delay(10);
 }
