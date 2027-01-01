@@ -1,130 +1,186 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
-#include <ESP32Servo.h> 
+#include <ESP32Servo.h>
 
-// Création des instances pour contrôler chaque moteur indépendamment
-Servo servo1;
-Servo servo2;
-Servo servo3;
-Servo servo4;
+// =========================================================================
+// 1. RÉGLAGES
+// =========================================================================
+// Code commun à la télécommande et au bras. Mettez LE MÊME nombre dans les deux programmes.
+const int CODE_TELECOMMANDE = 2026;
 
-// Définition des broches de sortie (PWM) de l'ESP32. 
-// Ces broches généreront le signal carré qui indique l'angle au servomoteur.
-const int pinS1 = 13;
-const int pinS2 = 12;
-const int pinS3 = 14;
-const int pinS4 = 26;
+const int NB_SERVOS = 4;
+
+// Broches de sortie (PWM) qui envoient à chaque servomoteur le signal indiquant son angle.
+const int brochesServo[NB_SERVOS] = {13, 12, 14, 26};
+
+// Limites de chaque servomoteur : le bras ne les dépasse jamais, quel que soit le message reçu.
+const int ANGLE_MIN[NB_SERVOS] = {10, 0, 0, 0};
+const int ANGLE_MAX[NB_SERVOS] = {90, 180, 170, 180};
+
+// Position de sécurité au démarrage
+const int ANGLE_DEPART[NB_SERVOS] = {70, 70, 100, 0};
 
 // La broche 2 correspond à la LED bleue intégrée sur la majorité des cartes ESP32
 const int pinLED = 2;
 
-// Définition du "moule" des données. Il est crucial que l'empreinte mémoire 
-// (le nombre et le type de variables) soit rigoureusement identique entre 
-// l'Émetteur et le Récepteur pour que le paquet soit décodé correctement.
+// Sans message pendant ce temps (en millisecondes), on considère que la télécommande est perdue.
+const unsigned long DELAI_PERTE_SIGNAL = 1000;
+
+// =========================================================================
+// 2. VARIABLES
+// =========================================================================
+// Ce "moule" doit être rigoureusement identique dans le programme de l'émetteur.
 typedef struct struct_message {
-  int angle1;
-  int angle2;
-  int angle3;
-  int angle4;
+  int code;
+  int angles[NB_SERVOS];
 } struct_message;
 
-// Instanciation de la structure pour stocker les valeurs reçues
-struct_message brasData;
+Servo servos[NB_SERVOS];
 
-// --- FONCTION DE RAPPEL (CALLBACK) ---
-// Cette fonction ne tourne pas dans le loop(). Elle est déclenchée de manière 
-// asynchrone (interruption matérielle) par le module Wi-Fi dès qu'un paquet est validé.
+// --- Variables partagées entre la réception Wi-Fi et la boucle principale ---
+int anglesDemandes[NB_SERVOS];
+volatile bool nouveauMessage = false;
+portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED; // Verrou pour l'accès simultané
+
+// --- Variables de la boucle principale ---
+int cibles[NB_SERVOS];      // Angles à atteindre
+int positions[NB_SERVOS];   // Angles actuels
+bool signalPresent = false;
+bool rattrapage = false;    // true = le bras rejoint lentement la position de la télécommande
+unsigned long dernierMessage = 0;
+unsigned long dernierAffichage = 0;
+
+// =========================================================================
+// 3. RÉCEPTION D'UN MESSAGE
+// =========================================================================
+// Cette fonction n'est pas appelée dans loop() : le Wi-Fi l'exécute tout seul dès qu'un message arrive.
+// Elle doit être très courte, sinon elle ralentit le Wi-Fi. Elle note donc seulement les angles demandés.
 void OnDataRecv(const esp_now_recv_info *info, const uint8_t *incomingData, int len) {
-  
-  // Transfert de la mémoire : on copie brutalement les octets bruts (incomingData) 
-  // dans notre structure formatée (brasData) pour pouvoir lire les variables.
-  memcpy(&brasData, incomingData, sizeof(brasData));
-  
-  // 1. Débogage visuel sur le Moniteur Série
-  Serial.print("\nPaquet reçu (");
-  Serial.print(len);
-  Serial.print(" octets) -> ");
-  Serial.print("S1: "); Serial.print(brasData.angle1);
-  Serial.print("° | S2: "); Serial.print(brasData.angle2);
-  Serial.print("° | S3: "); Serial.print(brasData.angle3);
-  Serial.print("° | S4: "); Serial.println(brasData.angle4);
+  struct_message recu;
 
-  // 2. Témoin visuel physique
-  // On lit l'état actuel de la broche (0 ou 1) et on inverse cet état avec '!'. 
-  // Cela fait clignoter la LED à la fréquence exacte de réception des paquets.
-  digitalWrite(pinLED, !digitalRead(pinLED)); 
+  // On ignore un message qui n'a pas la bonne taille : il ne vient pas de notre télécommande.
+  if (len != sizeof(recu)) return;
 
-  // 3. Commande matérielle
-  // L'ESP32 met à jour le rapport cyclique (duty cycle) des signaux PWM 
-  // sur les 4 broches pour forcer les servomoteurs à rejoindre la nouvelle position.
-  servo1.write(brasData.angle1);
-  servo2.write(brasData.angle2);
-  servo3.write(brasData.angle3);
-  servo4.write(brasData.angle4);
+  // On copie les octets bruts dans notre "moule" pour pouvoir lire les variables.
+  memcpy(&recu, incomingData, sizeof(recu));
+
+  // On ignore un message qui n'a pas le bon code.
+  if (recu.code != CODE_TELECOMMANDE) return;
+
+  portENTER_CRITICAL(&mux);
+  for (int i = 0; i < NB_SERVOS; i++) {
+    // constrain garde l'angle entre les limites du servomoteur
+    anglesDemandes[i] = constrain(recu.angles[i], ANGLE_MIN[i], ANGLE_MAX[i]);
+  }
+  nouveauMessage = true;
+  portEXIT_CRITICAL(&mux);
 }
 
+// =========================================================================
+// 4. MOUVEMENT DES SERVOMOTEURS
+// =========================================================================
+void bougerServos() {
+  // En rattrapage, on avance d'1 degré à la fois. Ensuite, on suit la télécommande sans attendre.
+  int pas = rattrapage ? 1 : 180;
+  bool enPlace = true;
+
+  for (int i = 0; i < NB_SERVOS; i++) {
+    int ecart = cibles[i] - positions[i];
+    positions[i] += constrain(ecart, -pas, pas);
+    servos[i].write(positions[i]);
+    if (abs(cibles[i] - positions[i]) > 2) enPlace = false;
+  }
+
+  if (enPlace) rattrapage = false;
+}
+
+// =========================================================================
+// 5. INITIALISATION
+// =========================================================================
 void setup() {
   Serial.begin(115200);
-  
-  // Configuration de la broche de la LED interne comme une sortie de courant
-  pinMode(pinLED, OUTPUT);
-  digitalWrite(pinLED, LOW); // Éteindre par défaut
 
-  // --- CONFIGURATION RADIO ---
-  // Le mode WIFI_STA (Station) désactive le mode Point d'Accès (WIFI_AP).
-  // Cela libère des ressources processeur et dédie l'antenne à la réception ESP-NOW.
+  pinMode(pinLED, OUTPUT);
+  digitalWrite(pinLED, LOW); // Éteinte par défaut
+
+  // --- SERVOMOTEURS ---
+  // L'ESP32 possède des générateurs PWM indépendants du processeur central.
+  // On en réserve 4 pour garantir un signal très stable, sans faire trembler les servomoteurs.
+  for (int i = 0; i < NB_SERVOS; i++) {
+    ESP32PWM::allocateTimer(i);
+  }
+
+  for (int i = 0; i < NB_SERVOS; i++) {
+    // La fréquence standard des servomoteurs classiques est de 50 Hz (un signal toutes les 20 millisecondes).
+    servos[i].setPeriodHertz(50);
+    // 500 et 2400 sont les durées d'impulsion en microsecondes (0 degré = 500us, 180 degrés = 2400us).
+    servos[i].attach(brochesServo[i], 500, 2400);
+
+    anglesDemandes[i] = ANGLE_DEPART[i];
+    positions[i] = ANGLE_DEPART[i];
+    servos[i].write(positions[i]);
+  }
+
+  // --- RADIO ---
+  // ESP-NOW ne cherche pas le canal tout seul : la télécommande et le bras doivent utiliser le même (ici le 1).
   WiFi.mode(WIFI_STA);
-  
-  // L'ESP-NOW n'a pas de mécanisme de recherche de canal. On force donc 
-  // le matériel radio à écouter exclusivement la fréquence spécifique du canal 1 (2412 MHz).
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
 
-  // --- CONFIGURATION DES TIMERS MATÉRIELS ---
-  // L'ESP32 possède des générateurs PWM indépendants du processeur central.
-  // On alloue ici 4 canaux matériels (timers) distincts pour garantir 
-  // un signal très stable sans faire trembler les servomoteurs.
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  
-  // La fréquence standard pour les servomoteurs analogiques classiques est de 50 Hz 
-  // (un signal envoyé toutes les 20 millisecondes).
-  servo1.setPeriodHertz(50);
-  servo2.setPeriodHertz(50);
-  servo3.setPeriodHertz(50);
-  servo4.setPeriodHertz(50);
-
-  // Attachement des broches aux timers. 
-  // Les paramètres 500 et 2400 sont la durée d'impulsion minimum et maximum en microsecondes.
-  // Ils définissent les limites physiques des servomoteurs (0 degrés = 500us, 180 degrés = 2400us).
-  servo1.attach(pinS1, 500, 2400);
-  servo2.attach(pinS2, 500, 2400);
-  servo3.attach(pinS3, 500, 2400);
-  servo4.attach(pinS4, 500, 2400);
-
-  // Initialisation à la position de sécurité pour éviter les chocs mécaniques au démarrage.
-  servo1.write(70);
-  servo2.write(70);
-  servo3.write(100);
-  servo4.write(0);
-
-  // --- DÉMARRAGE DU PROTOCOLE ---
-  // Initialisation de la couche logicielle ESP-NOW.
   if (esp_now_init() != ESP_OK) {
-    Serial.println("Erreur matérielle lors de l'initialisation ESP-NOW.");
-    return; // Stoppe la fonction setup si le module radio ne répond pas
+    Serial.println("ERREUR : ESP-NOW n'a pas pu démarrer.");
+    return;
   }
-  
-  // On indique à la couche logicielle réseau quelle fonction exécuter 
-  // lorsqu'un nouveau tampon de données (buffer) est plein.
+
+  // On indique quelle fonction exécuter lorsqu'un message arrive.
   esp_now_register_recv_cb(OnDataRecv);
-  
-  Serial.println("Initialisation terminée. En attente de paquets réseau...");
+  Serial.println("Bras prêt. En attente de la télécommande...");
 }
 
+// =========================================================================
+// 6. BOUCLE PRINCIPALE
+// =========================================================================
 void loop() {
-  // Le processeur principal reste inactif ici.
-  // L'ESP32 gère la réception Wi-Fi sur son propre cœur matériel ou via les interruptions.
+  // 1. Récupère les derniers angles demandés
+  portENTER_CRITICAL(&mux);
+  bool messageArrive = nouveauMessage;
+  nouveauMessage = false;
+  for (int i = 0; i < NB_SERVOS; i++) {
+    cibles[i] = anglesDemandes[i];
+  }
+  portEXIT_CRITICAL(&mux);
+
+  // 2. Surveille la télécommande
+  if (messageArrive) {
+    dernierMessage = millis();
+    digitalWrite(pinLED, !digitalRead(pinLED)); // La LED clignote tant que des messages arrivent
+    if (!signalPresent) {
+      signalPresent = true;
+      rattrapage = true; // Le bras rejoint la télécommande en douceur
+      Serial.println("Télécommande connectée.");
+    }
+  }
+  else if (signalPresent && millis() - dernierMessage > DELAI_PERTE_SIGNAL) {
+    signalPresent = false;
+    digitalWrite(pinLED, LOW);
+    Serial.println("Signal perdu : le bras garde sa position.");
+  }
+
+  // 3. Fait bouger le bras
+  if (signalPresent) bougerServos();
+
+  // 4. Affiche les angles deux fois par seconde
+  if (signalPresent && millis() - dernierAffichage > 500) {
+    dernierAffichage = millis();
+    for (int i = 0; i < NB_SERVOS; i++) {
+      Serial.print("S");
+      Serial.print(i + 1);
+      Serial.print(": ");
+      Serial.print(positions[i]);
+      Serial.print("°  ");
+    }
+    Serial.println();
+  }
+
+  delay(20);
 }
