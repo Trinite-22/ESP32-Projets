@@ -9,7 +9,8 @@
 // Le SSID est le nom public qui sera visible lors de la recherche de réseaux sur ton smartphone.
 const char* ssidAP = "Mon_ESP32_Dashboard"; 
 // Clé de sécurité WPA2 (Doit impérativement contenir au moins 8 caractères pour être valide).
-const char* passwordAP = "";//Mettez ici le mot de passe que vous voulez utuliser pour votre réseaux.
+// Sans mot de passe valide, le programme refuse de démarrer : n'importe qui pourrait commander les lampes.
+const char* passwordAP = ""; // Mettez ici le mot de passe que vous voulez utiliser pour votre réseau.
 
 // Instanciation de l'objet WebServer. Le port 80 est le port standard pour le trafic HTTP non sécurisé.
 WebServer server(80);
@@ -18,7 +19,11 @@ WebServer server(80);
 // 2. CONFIGURATION DU MATÉRIEL (Assignation des GPIO)
 // =========================================================================
 // Tableau contenant les numéros des broches physiques (GPIO) de l'ESP32 reliées aux modules relais.
-const int brochesRelais[4] = {26, 27, 14, 12}; 
+// On évite les GPIO 12 et 14 : au démarrage, le premier peut bloquer l'ESP32 et le second peut activer un relais.
+const int brochesRelais[4] = {26, 27, 25, 33};
+
+// Mémoire de l'état des lampes (true = allumée), pour que la page web affiche toujours la réalité.
+bool etatLampes[4] = {false, false, false, false};
 
 // Configuration de la sonde de température et d'humidité.
 #define DHTPIN 4       // Le signal de données du capteur est connecté au GPIO 4.
@@ -97,6 +102,10 @@ const char index_html[] PROGMEM = R"=====(
         .btn-on {
             background-color: #81d742;
         }
+        /* Entoure le bouton qui correspond à l'état réel de la lampe */
+        .btn.actif {
+            outline: 4px solid #2c2c2c;
+        }
         .btn-off {
             background-color: #ff0000;
         }
@@ -157,6 +166,8 @@ const char index_html[] PROGMEM = R"=====(
             .activity-log {
                 height: 100px;
             }
+        }
+
             /* Cible la zone de signature qui sera située tout en bas de la page.
            Comme le body utilise "display: flex" et "flex-direction: column", 
            cet élément viendra s'empiler naturellement sous votre tableau de bord.
@@ -199,10 +210,6 @@ const char index_html[] PROGMEM = R"=====(
             /* Assombrit légèrement le bleu au survol pour accentuer l'effet interactif */
             color: #003d82;
         }
-
-        }
-        
-
     </style>
 </head>
 <body>
@@ -210,20 +217,20 @@ const char index_html[] PROGMEM = R"=====(
         <div class="top-section">
             <div class="panel">
                 <div class="button-row">
-                    <button class="btn btn-on" onclick="actionLampe(1, 'ON')"><span>Lampe1</span><span>ON</span></button>
-                    <button class="btn btn-off" onclick="actionLampe(1, 'OFF')"><span>Lampe1</span><span>OFF</span></button>
+                    <button id="on-1" class="btn btn-on" onclick="actionLampe(1, 'ON')"><span>Lampe1</span><span>ON</span></button>
+                    <button id="off-1" class="btn btn-off" onclick="actionLampe(1, 'OFF')"><span>Lampe1</span><span>OFF</span></button>
                 </div>
                 <div class="button-row">
-                    <button class="btn btn-on" onclick="actionLampe(2, 'ON')"><span>Lampe2</span><span>ON</span></button>
-                    <button class="btn btn-off" onclick="actionLampe(2, 'OFF')"><span>Lampe2</span><span>OFF</span></button>
+                    <button id="on-2" class="btn btn-on" onclick="actionLampe(2, 'ON')"><span>Lampe2</span><span>ON</span></button>
+                    <button id="off-2" class="btn btn-off" onclick="actionLampe(2, 'OFF')"><span>Lampe2</span><span>OFF</span></button>
                 </div>
                 <div class="button-row">
-                    <button class="btn btn-on" onclick="actionLampe(3, 'ON')"><span>Lampe3</span><span>ON</span></button>
-                    <button class="btn btn-off" onclick="actionLampe(3, 'OFF')"><span>Lampe3</span><span>OFF</span></button>
+                    <button id="on-3" class="btn btn-on" onclick="actionLampe(3, 'ON')"><span>Lampe3</span><span>ON</span></button>
+                    <button id="off-3" class="btn btn-off" onclick="actionLampe(3, 'OFF')"><span>Lampe3</span><span>OFF</span></button>
                 </div>
                 <div class="button-row">
-                    <button class="btn btn-on" onclick="actionLampe(4, 'ON')"><span>Lampe4</span><span>ON</span></button>
-                    <button class="btn btn-off" onclick="actionLampe(4, 'OFF')"><span>Lampe4</span><span>OFF</span></button>
+                    <button id="on-4" class="btn btn-on" onclick="actionLampe(4, 'ON')"><span>Lampe4</span><span>ON</span></button>
+                    <button id="off-4" class="btn btn-off" onclick="actionLampe(4, 'OFF')"><span>Lampe4</span><span>OFF</span></button>
                 </div>
             </div>
             <div class="panel sensor-panel">
@@ -248,44 +255,86 @@ const char index_html[] PROGMEM = R"=====(
     </div>
     <div class="signature">
         Dashboard ESP32 &copy; 2026 - Conçu par 
-        <a href="https://github.com/Tinite-22" target="_blank">Low_Cost_Ingenieur</a>
+        <a href="https://github.com/Trinite-22" target="_blank">Low_Cost_Ingenieur</a>
     </div>
 
     <script>
-        function actionLampe(numeroLampe, etat) {
-            const texteAction = "-Lampe" + numeroLampe + ": " + etat;
-            const boiteActivite = document.getElementById("log-box");
-            
-            boiteActivite.innerHTML += texteAction + "<br>";
-            boiteActivite.scrollTop = boiteActivite.scrollHeight;
+        let connexionPerdue = false;
+        let capteurEnPanne = false;
 
+        // Ajoute une ligne dans le journal d'activité
+        function ecrireJournal(texte) {
+            const boiteActivite = document.getElementById("log-box");
+            boiteActivite.innerHTML += texte + "<br>";
+            boiteActivite.scrollTop = boiteActivite.scrollHeight;
+        }
+
+        // Entoure le bouton ON ou OFF selon l'état réel de chaque lampe
+        function afficherEtats(lampes) {
+            lampes.forEach((allumee, i) => {
+                document.getElementById("on-" + (i + 1)).classList.toggle("actif", allumee);
+                document.getElementById("off-" + (i + 1)).classList.toggle("actif", !allumee);
+            });
+        }
+
+        // Envoie un ordre, et n'écrit dans le journal que si l'ESP32 l'a bien exécuté
+        function actionLampe(numeroLampe, etat) {
             fetch('/api/lampe?id=' + numeroLampe + '&etat=' + etat)
                 .then(response => {
-                    if(!response.ok) {
-                        boiteActivite.innerHTML += "<i>Erreur : L'ESP32 n'a pas répondu correctement.</i><br>";
-                    }
+                    if (!response.ok) throw new Error("Commande refusée");
+                    return response.json();
                 })
-                .catch(error => {
-                    boiteActivite.innerHTML += "<i>Erreur réseau : Connexion perdue.</i><br>";
+                .then(data => {
+                    afficherEtats(data.lampes);
+                    ecrireJournal("-Lampe" + numeroLampe + ": " + etat);
+                })
+                .catch(() => ecrireJournal("<i>Erreur : la commande de la lampe " + numeroLampe + " a échoué.</i>"));
+        }
+
+        function recupererEtats() {
+            fetch('/api/etat')
+                .then(response => response.json())
+                .then(data => {
+                    afficherEtats(data.lampes);
+                    if (connexionPerdue) ecrireJournal("Connexion rétablie.");
+                    connexionPerdue = false;
+                })
+                .catch(() => {
+                    // Sans réponse, on ne connaît plus l'état des lampes : aucun bouton n'est entouré
+                    document.querySelectorAll(".actif").forEach(bouton => bouton.classList.remove("actif"));
+                    if (!connexionPerdue) ecrireJournal("<i>Connexion à l'ESP32 perdue.</i>");
+                    connexionPerdue = true;
                 });
+        }
+
+        function afficherCapteurs(temperature, humidite) {
+            document.getElementById("valeur-temp").innerText = "TEM: " + temperature;
+            document.getElementById("valeur-hum").innerText = "HUM: " + humidite;
         }
 
         function recupererCapteurs() {
             fetch('/api/capteurs')
                 .then(response => response.json())
                 .then(data => {
-                    if(data.erreur) {
-                        console.error("Problème de lecture du capteur DHT.");
+                    if (data.erreur) {
+                        afficherCapteurs("erreur", "erreur");
+                        if (!capteurEnPanne) ecrireJournal("<i>Le capteur DHT22 ne répond pas.</i>");
+                        capteurEnPanne = true;
                         return;
                     }
-                    document.getElementById("valeur-temp").innerText = "TEM: " + data.temperature + "°C";
-                    document.getElementById("valeur-hum").innerText = "HUM: " + data.humidite + "%";
+                    capteurEnPanne = false;
+                    afficherCapteurs(data.temperature + "°C", data.humidite + "%");
                 })
-                .catch(err => console.error("Erreur de récupération des données :", err));
+                .catch(() => afficherCapteurs("--°C", "--%"));
         }
 
-        setInterval(recupererCapteurs, 5000);
-        recupererCapteurs();
+        function actualiser() {
+            recupererEtats();
+            recupererCapteurs();
+        }
+
+        setInterval(actualiser, 5000); // Toutes les 5 secondes
+        actualiser();
     </script>
 </body>
 </html>
@@ -294,6 +343,24 @@ const char index_html[] PROGMEM = R"=====(
 // =========================================================================
 // 4. LES ROUTES DU SERVEUR WEB (Traitement des requêtes entrantes)
 // =========================================================================
+
+// Allume ou éteint une lampe, et retient son nouvel état.
+// Attention : De nombreux modules relais s'activent lorsqu'ils reçoivent un état BAS (LOW) et se coupent sur HAUT (HIGH).
+void commanderLampe(int index, bool allumer) {
+  etatLampes[index] = allumer;
+  digitalWrite(brochesRelais[index], allumer ? LOW : HIGH);
+}
+
+// Prépare l'état des 4 lampes au format JSON. Exemple : {"lampes": [true, false, false, false]}
+String etatLampesJson() {
+  String json = "{\"lampes\": [";
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) json += ", ";
+    json += etatLampes[i] ? "true" : "false";
+  }
+  json += "]}";
+  return json;
+}
 
 // Fonction appelée quand l'utilisateur tape l'adresse IP de l'ESP32 (Route racine "/").
 void handleRoot() {
@@ -316,26 +383,25 @@ void handleLampe() {
     int indexTableau = idLampe - 1;
 
     // Protection contre les débordements de mémoire : Vérifie que l'index demandé correspond bien à une lampe existante.
-    if (indexTableau >= 0 && indexTableau < 4) {
-      
-      // Logique d'activation des relais.
-      // Attention : De nombreux modules relais s'activent lorsqu'ils reçoivent un état BAS (LOW) et se coupent sur HAUT (HIGH).
-      if (etat == "ON") {
-        digitalWrite(brochesRelais[indexTableau], LOW); // Allume la lampe.
-      } else if (etat == "OFF") {
-        digitalWrite(brochesRelais[indexTableau], HIGH); // Éteint la lampe.
-      }
-      
-      // Confirme au JavaScript que l'ordre matériel a bien été exécuté.
-      server.send(200, "text/plain", "Commande executee");
-    } else {
+    if (indexTableau < 0 || indexTableau >= 4) {
       // Renvoie une erreur HTTP 400 (Bad Request) si le numéro de lampe est en dehors de la plage 1-4.
       server.send(400, "text/plain", "Erreur : Numéro de lampe invalide");
+    } else if (etat != "ON" && etat != "OFF") {
+      server.send(400, "text/plain", "Erreur : L'état doit être ON ou OFF");
+    } else {
+      commanderLampe(indexTableau, etat == "ON");
+      // Confirme au JavaScript que l'ordre matériel a bien été exécuté, en renvoyant l'état des 4 lampes.
+      server.send(200, "application/json", etatLampesJson());
     }
   } else {
     // Renvoie une erreur HTTP 400 si l'URL est mal formatée.
     server.send(400, "text/plain", "Erreur : Paramètres manquants");
   }
+}
+
+// Fonction appelée quand le JavaScript exécute : fetch('/api/etat')
+void handleEtat() {
+  server.send(200, "application/json", etatLampesJson());
 }
 
 // Fonction appelée quand le JavaScript exécute : fetch('/api/capteurs')
@@ -365,6 +431,14 @@ void handleCapteurs() {
 // =========================================================================
 // 5. INITIALISATION (Exécutée une seule fois au démarrage de la carte)
 // =========================================================================
+// Répète un message d'erreur toutes les 5 secondes. Le programme ne va pas plus loin.
+void bloquer(const char* message) {
+  while (true) {
+    Serial.println(message);
+    delay(5000);
+  }
+}
+
 void setup() {
   // Ouvre le port série de l'ordinateur pour lire les messages de débogage (vitesse de 115200 bauds).
   Serial.begin(115200);
@@ -374,8 +448,8 @@ void setup() {
   for (int i = 0; i < 4; i++) {
     // Définit la broche comme une SORTIE de courant.
     pinMode(brochesRelais[i], OUTPUT);
-    // Force un état HIGH immédiat pour s'assurer que toutes les lampes sont ÉTEINTES au démarrage (logique inversée).
-    digitalWrite(brochesRelais[i], HIGH); 
+    // S'assure que toutes les lampes sont ÉTEINTES au démarrage.
+    commanderLampe(i, false);
   }
 
   // Démarrage de la bibliothèque gérant le composant physique DHT22.
@@ -384,10 +458,15 @@ void setup() {
 
   // Configuration du réseau Wi-Fi de l'ESP32.
   // WIFI_AP signifie "Access Point" (L'ESP32 crée son propre routeur interne, sans avoir besoin de ta box internet locale).
+  if (strlen(passwordAP) < 8) {
+    bloquer("ERREUR : choisissez un mot de passe d'au moins 8 caractères dans passwordAP.");
+  }
   WiFi.mode(WIFI_AP); 
   
   // Démarre la diffusion du réseau sans-fil en utilisant le nom et le mot de passe définis en haut du code.
-  WiFi.softAP(ssidAP, passwordAP);
+  if (!WiFi.softAP(ssidAP, passwordAP)) {
+    bloquer("ERREUR : le réseau Wi-Fi n'a pas pu être créé.");
+  }
 
   // Affichage des informations de connexion dans le Moniteur Série pour l'utilisateur.
   Serial.println("");
@@ -402,6 +481,7 @@ void setup() {
   // Cartographie des requêtes web : "Quand le navigateur demande l'adresse X, exécute la fonction C++ Y".
   server.on("/", handleRoot);              // Route pour l'affichage de la page web.
   server.on("/api/lampe", handleLampe);    // Route d'API pour la commande des relais.
+  server.on("/api/etat", handleEtat);      // Route d'API pour connaître l'état des lampes.
   server.on("/api/capteurs", handleCapteurs); // Route d'API pour l'envoi des données DHT22.
 
   // Démarre formellement le composant serveur web pour le mettre à l'écoute des requêtes HTTP.
