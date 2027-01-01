@@ -53,10 +53,22 @@ int dureeNotes[] = {
   8, 8, 4, 4, 4, 2
 };
 
-// --- VARIABLE D'ÉTAT (La mémoire du programme) ---
+// --- RÉGLAGES DU TEMPS (en millisecondes) ---
+// Une flamme vacille toujours un peu. Un changement ne compte que s'il dure au moins ce temps.
+const unsigned long DUREE_CONFIRMATION = 500;
+// Vitesse de clignotement de la petite flamme dessinée sur l'écran.
+const unsigned long DUREE_CLIGNOTEMENT = 400;
+
+// --- VARIABLES D'ÉTAT (La mémoire du programme) ---
 // Un "bool" (booléen) est une variable qui ne peut retenir que deux choses : VRAI (true) ou FAUX (false).
-// Au début, la bougie n'est pas soufflée, donc c'est faux (false).
-bool bougieSoufflee = false; 
+bool flammeConfirmee = false; // Le capteur voit-il une flamme, de façon certaine ?
+bool bougieAllumee = false;   // La bougie a-t-elle été allumée ?
+bool bougieSoufflee = false;  // La bougie a-t-elle été soufflée ?
+bool flammeDessinee = false;  // La petite flamme est-elle visible sur l'écran ?
+
+// Ces deux variables retiennent une heure, comme quand on regarde sa montre.
+unsigned long debutChangement = 0;
+unsigned long dernierClignotement = 0;
 
 
 // ==========================================
@@ -76,9 +88,8 @@ void setup() {
     for(;;); // Boucle infinie : le programme s'arrête ici si l'écran ne marche pas.
   }
   
-  // On nettoie l'écran (on efface tout) puis on affiche (display) ce nettoyage.
-  display.clearDisplay();
-  display.display();
+  // On affiche le premier message, en attendant que quelqu'un allume la bougie.
+  afficherAccueil();
 }
 
 
@@ -86,23 +97,24 @@ void setup() {
 // FONCTION LOOP : L'ACTION PRINCIPALE (Lu en boucle à l'infini)
 // ==========================================
 void loop() {
-  // 1. On va demander au capteur s'il voit du feu.
-  // digitalRead lit l'état de la broche : LOW (0, il y a du feu) ou HIGH (1, pas de feu).
-  int etatFlamme = digitalRead(FLAME_SENSOR_PIN);
+  // 1. On demande au capteur s'il voit du feu.
+  lireFlamme();
 
-  // ÉTAPE 1 : Si le capteur voit du feu (LOW) ET (&&) que la bougie n'a pas encore été soufflée
-  // Le "!" avant bougieSoufflee veut dire "PAS". Donc "si bougieSoufflee est faux".
-  if (etatFlamme == LOW && !bougieSoufflee) {
-    afficherMessageVoeu(); // On appelle notre fonction qui affiche le texte (voir plus bas)
+  // ÉTAPE 1 : Si une flamme apparaît ET (&&) que la bougie n'était pas encore allumée
+  // Le "!" devant bougieAllumee veut dire "PAS". Donc "si la bougie n'est pas déjà allumée".
+  if (flammeConfirmee && !bougieAllumee) {
+    bougieAllumee = true;
+    bougieSoufflee = false; // On peut recommencer : rallumer la bougie relance le jeu !
+    afficherMessageVoeu();  // On appelle notre fonction qui affiche le texte (voir plus bas)
   }
-  
-  // ÉTAPE 2 : Si le capteur NE voit PLUS de feu (HIGH) ET qu'on vient juste de la souffler
-  else if (etatFlamme == HIGH && !bougieSoufflee) {
-    bougieSoufflee = true; // On change la mémoire : OUI, elle a été soufflée ! 
-                           // Comme ça, on ne relancera pas la musique en boucle.
-    
+
+  // ÉTAPE 2 : Si la flamme a disparu ALORS QUE la bougie était allumée : quelqu'un a soufflé !
+  else if (!flammeConfirmee && bougieAllumee) {
+    bougieAllumee = false;
+    bougieSoufflee = true;
     afficherGateau(); // On dessine le gâteau
     jouerMusique();   // On joue "Joyeux anniversaire"
+    debutChangement = millis(); // La musique a duré longtemps : on remet le chrono à zéro
   }
 
   // ÉTAPE 3 : Que se passe-t-il après l'événement ?
@@ -119,7 +131,32 @@ void loop() {
 // Plutôt que de mettre tout le code complexe dans le "loop", on le range 
 // dans des blocs nommés "void ...". Ça rend la lecture beaucoup plus claire !
 
-// --- Fonction pour afficher le texte de départ ---
+// --- Fonction pour lire le capteur sans se faire piéger par une flamme qui vacille ---
+void lireFlamme() {
+  // digitalRead lit l'état de la broche : LOW (0, il y a du feu) ou HIGH (1, pas de feu).
+  bool flammeVue = (digitalRead(FLAME_SENSOR_PIN) == LOW);
+
+  if (flammeVue == flammeConfirmee) {
+    debutChangement = millis(); // Rien n'a changé : on remet le chrono à zéro
+  }
+  else if (millis() - debutChangement >= DUREE_CONFIRMATION) {
+    flammeConfirmee = flammeVue; // Le changement dure depuis assez longtemps : on y croit !
+  }
+}
+
+// --- Fonction pour afficher l'écran d'accueil ---
+void afficherAccueil() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SH110X_WHITE);
+  display.setCursor(16, 20);
+  display.println(F("Allume la bougie"));
+  display.setCursor(22, 35);
+  display.println(F("pour commencer"));
+  display.display();
+}
+
+// --- Fonction pour afficher le message du voeu ---
 void afficherMessageVoeu() {
   display.clearDisplay();             // 1. On efface l'écran
   display.setTextSize(1);             // 2. On choisit la taille du texte
@@ -165,16 +202,18 @@ void afficherGateau() {
 }
 
 // --- Fonction pour simuler une petite flamme qui clignote ---
+// Elle n'utilise pas "delay" : pendant une pause, la carte ne pourrait pas surveiller la bougie.
 void animerFlammeOLED() {
-  // On dessine un cercle plein (fillCircle) en X=64, Y=13, de rayon 3.
-  display.fillCircle(64, 13, 3, SH110X_WHITE);
-  display.display();
-  delay(500); // Le programme fait une pause de 500 millisecondes (0.5 seconde)
+  // Si le dernier clignotement est trop récent, on sort tout de suite de la fonction.
+  if (millis() - dernierClignotement < DUREE_CLIGNOTEMENT) return;
 
-  // On dessine un cercle noir par-dessus pour "effacer" la flamme
-  display.fillCircle(64, 13, 3, SH110X_BLACK);
+  dernierClignotement = millis();
+  flammeDessinee = !flammeDessinee; // On inverse : visible, cachée, visible...
+
+  // On dessine un cercle plein (fillCircle) en X=64, Y=13, de rayon 3.
+  // Blanc pour montrer la flamme, noir pour l'effacer.
+  display.fillCircle(64, 13, 3, flammeDessinee ? SH110X_WHITE : SH110X_BLACK);
   display.display();
-  delay(300); // Pause de 300 millisecondes
 }
 
 // --- Fonction pour jouer la mélodie au buzzer ---
@@ -192,7 +231,7 @@ void jouerMusique() {
     // "tone" fait sonner le buzzer (Sur quelle broche ? Quelle note ? Combien de temps ?)
     tone(BUZZER_PIN, melodie[i], duree);
     
-    // Pour bien séparer les notes, on ajoute une petite pause (1.30 fois la durée de la note)
+    // Pour bien séparer les notes, on ajoute une petite pause (1,5 fois la durée de la note en tout)
     int pauseEntreNotes = duree * 1.50;
     delay(pauseEntreNotes);
     
